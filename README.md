@@ -57,15 +57,6 @@ python train.py ./data/YAGO
 
 ### Inductive settings (in `inductive`)
 
-#### WN18RR datasets
-
-```bash
-python train.py ./data/WN18RR_v1 --inductive
-python train.py ./data/WN18RR_v2 --inductive
-python train.py ./data/WN18RR_v3 --inductive
-python train.py ./data/WN18RR_v4 --inductive
-```
-
 #### FB237 datasets
 
 ```bash
