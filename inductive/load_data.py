@@ -1,5 +1,3 @@
-
-
 import os
 from collections import defaultdict
 from typing import Dict, List, Tuple
@@ -43,13 +41,11 @@ class DataLoader:
         self.id2relation = {idx: name for name, idx in self.relation2id.items()}
 
         
-        
         source_facts = self.read_triples("facts.txt")
         source_train = self.read_triples("train.txt")
         self.valid_triples = self.read_triples("valid.txt")
         self.test_triples = self.read_triples("test.txt")
 
-        
         
         self.observed_forward = [
             triple
@@ -329,8 +325,6 @@ class DataLoader:
         self._resplit_fact_train()
 
 
-
-
     @staticmethod
     def get_filter(triples: List[List[int]]):
         filters = defaultdict(set)
@@ -347,9 +341,13 @@ class InductiveDataLoader:
         n_batch: int = 32,
         ppr_alpha: float = 0.15,
         ppr_iterations: int = 20,
+        fact_supervision_ratio: float = 0.0,
     ):
         self.task_dir = task_dir
         self.ind_dir = task_dir + "_ind"
+        self.fact_supervision_ratio = float(fact_supervision_ratio)
+        if not 0.0 <= self.fact_supervision_ratio < 1.0:
+            raise ValueError("inductive fact supervision ratio must be in [0, 1)")
         self.n_batch = int(n_batch)
         self.ppr_alpha = float(ppr_alpha)
         self.ppr_iterations = int(ppr_iterations)
@@ -408,47 +406,41 @@ class InductiveDataLoader:
         )
 
         
-        self.train_graph_triples = self.double_triples(tra_train_forward)
-        self.ind_graph_triples = self.double_triples(ind_train_forward)
-        self.train_KG, self.train_sub = self.load_graph(
-            self.train_graph_triples, self.n_ent
+        self._source_train_forward_raw = [tuple(t) for t in tra_train_forward]
+        self._source_train_forward = list(dict.fromkeys(self._source_train_forward_raw))
+        self._base_train_triples = self.double_triples(tra_valid_forward)
+        self._base_train_query_count = len(self.load_query(self._base_train_triples)[0])
+
+        self.eval_graph_triples = self.double_triples(tra_train_forward)
+        self.eval_KG, self.eval_sub = self.load_graph(
+            self.eval_graph_triples, self.n_ent
         )
+        self.eval_transition = self._build_transition_matrix(self.eval_KG, self.n_ent)
+        self.eval_relation_profile = self._build_relation_profile(
+            self.eval_graph_triples, self.n_ent
+        )
+        self._ppr_cache_valid = {}
+
+        self.ind_graph_triples = self.double_triples(ind_train_forward)
         self.ind_KG, self.ind_sub = self.load_graph(
             self.ind_graph_triples, self.n_ent_ind
         )
-        
-        
-        
-        
-        self.train_relation_profile = self._build_relation_profile(
-            self.train_graph_triples, self.n_ent
-        )
+        self.ind_transition = self._build_transition_matrix(self.ind_KG, self.n_ent_ind)
         self.ind_relation_profile = self._build_relation_profile(
             self.ind_graph_triples, self.n_ent_ind
         )
-        self.train_transition = self._build_transition_matrix(
-            self.train_KG, self.n_ent
-        )
-        self.ind_transition = self._build_transition_matrix(
-            self.ind_KG, self.n_ent_ind
-        )
-        self._ppr_cache_train = {}
         self._ppr_cache_eval = {}
 
-        
-        
-        
-        self.train_triples = self.double_triples(tra_valid_forward)
         self.valid_triples = self.double_triples(tra_test_forward)
         self.test_triples = self.double_triples(
             ind_valid_forward + ind_test_forward
         )
-        self.train_q, self.train_a = self.load_query(self.train_triples)
         self.valid_q, self.valid_a = self.load_query(self.valid_triples)
         self.test_q, self.test_a = self.load_query(self.test_triples)
-        self.n_train = len(self.train_q)
         self.n_valid = len(self.valid_q)
         self.n_test = len(self.test_q)
+        self._completed_epochs = 0
+        self._resplit_inductive_supervision()
 
         self.val_filters = self.get_filter(
             self.double_triples(
@@ -460,6 +452,68 @@ class InductiveDataLoader:
                 ind_train_forward + ind_valid_forward + ind_test_forward
             )
         )
+
+    def _resplit_inductive_supervision(self):
+        forward = self._source_train_forward
+        if self.fact_supervision_ratio <= 0.0:
+            support_forward = self._source_train_forward_raw
+            extra_forward = []
+        else:
+            if len(forward) < 2:
+                raise ValueError("fact supervision requires at least two train facts")
+
+            groups = defaultdict(list)
+            for h, r, t in forward:
+                groups[(h, r)].append((h, r, t))
+
+            budget = max(1, int(len(forward) * self.fact_supervision_ratio))
+            max_extra_queries = max(1, self._base_train_query_count // 2)
+            selected = set()
+            used_facts = 0
+            keys = list(groups)
+            for index in np.random.permutation(len(keys)):
+                key = keys[int(index)]
+                size = len(groups[key])
+                if used_facts + size > budget:
+                    continue
+                if len(selected) >= max_extra_queries:
+                    break
+                selected.add(key)
+                used_facts += size
+                if used_facts >= budget:
+                    break
+
+            if not selected:
+                smallest = min(keys, key=lambda key: len(groups[key]))
+                if len(groups[smallest]) >= len(forward):
+                    raise ValueError("cannot hold out a query while retaining a support graph")
+                selected.add(smallest)
+
+            support_forward = [
+                triple for triple in self._source_train_forward_raw
+                if triple[:2] not in selected
+            ]
+            extra_forward = [triple for triple in forward if triple[:2] in selected]
+            assert support_forward, "inductive training support must not be empty"
+
+        self._extra_query_count = len(set((h, r) for h, r, _ in extra_forward))
+        self.train_graph_triples = self.double_triples(support_forward)
+        support_answers = defaultdict(set)
+        for h, r, t in self.train_graph_triples:
+            support_answers[(int(h), int(r))].add(int(t))
+        self._support_answers_by_query = support_answers
+        self.train_KG, self.train_sub = self.load_graph(
+            self.train_graph_triples, self.n_ent
+        )
+        self.train_transition = self._build_transition_matrix(self.train_KG, self.n_ent)
+        self.train_relation_profile = self._build_relation_profile(
+            self.train_graph_triples, self.n_ent
+        )
+        self._ppr_cache_train = {}
+
+        self.train_triples = self._base_train_triples + [list(t) for t in extra_forward]
+        self.train_q, self.train_a = self.load_query(self.train_triples)
+        self.n_train = len(self.train_q)
 
     @staticmethod
     def _read_id_file(path: str) -> Dict[str, int]:
@@ -519,12 +573,20 @@ class InductiveDataLoader:
         raise ValueError(f"unknown mode: {mode}")
 
     def _graph_for_mode(self, mode: str):
-        if mode in {"train", "valid"}:
+        if mode == "train":
             return (
                 self.train_KG,
                 self.train_sub,
                 self.train_transition,
                 self._ppr_cache_train,
+                self.n_ent,
+            )
+        if mode == "valid":
+            return (
+                self.eval_KG,
+                self.eval_sub,
+                self.eval_transition,
+                self._ppr_cache_valid,
                 self.n_ent,
             )
         if mode in {"test", "eval", "inductive"}:
@@ -597,8 +659,10 @@ class InductiveDataLoader:
     ) -> torch.Tensor:
         
         nodes = np.asarray(nodes, dtype=np.int64)
-        if mode in {"train", "valid"}:
+        if mode == "train":
             profile = self.train_relation_profile
+        elif mode == "valid":
+            profile = self.eval_relation_profile
         elif mode in {"test", "eval", "inductive"}:
             profile = self.ind_relation_profile
         else:
@@ -742,9 +806,15 @@ class InductiveDataLoader:
         labels = np.zeros((len(batch_idx), n_ent), dtype=np.float32)
         for row, index in enumerate(batch_idx):
             labels[row, answers[int(index)]] = 1.0
+
         return subs, rels, labels
 
     def shuffle_train(self):
+        if self.fact_supervision_ratio > 0.0:
+            self._completed_epochs += 1
+            if self._completed_epochs % 10 == 0:
+                self._resplit_inductive_supervision()
+                return
         if self.n_train <= 1:
             return
         order = np.random.permutation(self.n_train)

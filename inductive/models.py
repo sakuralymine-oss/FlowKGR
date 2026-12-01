@@ -1,5 +1,3 @@
-
-
 import math
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
@@ -65,15 +63,6 @@ class BellmanFordGNNLayer(nn.Module):
         self.Wr_attn = nn.Linear(dim, attn_dim, bias=False)
         self.Wqr_attn = nn.Linear(dim, attn_dim)
         self.w_alpha = nn.Linear(attn_dim, 1, bias=False)
-        
-        
-        
-        self.message = nn.Sequential(
-            nn.Linear(dim * 6, dim * 2),
-            nn.LayerNorm(dim * 2),
-            nn.SiLU(),
-            nn.Linear(dim * 2, dim, bias=False),
-        )
         self.aggregate = nn.Sequential(
             nn.Linear(dim * 12, dim),
             nn.LayerNorm(dim),
@@ -115,18 +104,7 @@ class BellmanFordGNNLayer(nn.Module):
                 + self.Wqr_attn(r_query)
             )
             alpha = torch.sigmoid(self.w_alpha(attention_hidden))
-            message_input = torch.cat(
-                [
-                    h_src,
-                    r_edge,
-                    r_query,
-                    h_src * r_edge,
-                    r_edge * r_query,
-                    r_edge - r_query,
-                ],
-                dim=-1,
-            )
-            message = self.message(message_input) * alpha
+            message = h_src * r_edge * alpha
 
             degree = scatter(
                 torch.ones_like(dst, dtype=message.dtype),
@@ -332,7 +310,6 @@ class DirectSetPredictor(nn.Module):
         super().__init__()
         
         
-        
         self.token_projection = nn.Sequential(
             nn.Linear(dim, dim * 3),
             nn.LayerNorm(dim * 3),
@@ -396,8 +373,8 @@ class FMGNNReasoner(nn.Module):
         self.unreached_score = min(float(getattr(params, "unreached_score", -1e9)), -1e9)
         self.ode_steps = int(getattr(params, "ode_steps", 4))
         self.eval_path_samples = int(getattr(params, "eval_path_samples", 1))
-        self.fm_source_power = float(getattr(params, "fm_source_power", 2.0))
-        self.fm_source_fraction = float(getattr(params, "fm_source_fraction", 0.50))
+        self.fm_source_power = float(getattr(params, "fm_source_power", 1.0))
+        self.fm_source_fraction = float(getattr(params, "fm_source_fraction", 0.0))
         self.target_negative_mass = float(getattr(params, "target_negative_mass", 0.05))
         self.deterministic_vae = bool(getattr(params, "deterministic_vae", False))
         self.static_scorer = bool(getattr(params, "static_scorer", False))
@@ -409,6 +386,11 @@ class FMGNNReasoner(nn.Module):
             getattr(params, "ablate_plain_encoder", False)
         )
         self.inductive = bool(getattr(params, "inductive", False))
+        self.dropedge_rate = float(getattr(params, "dropedge_rate", 0.0))
+        if not 0.0 <= self.dropedge_rate < 1.0:
+            raise ValueError("dropedge_rate must be in [0, 1)")
+        self._dropedge_generator = torch.Generator(device=params.device)
+        self._dropedge_generator.manual_seed(int(getattr(params, "seed", 1234)) + 77431)
         self.local_relation_context = bool(
             getattr(params, "local_relation_context", False)
         )
@@ -431,18 +413,6 @@ class FMGNNReasoner(nn.Module):
         )
         for layer in self.layers:
             layer.rela_embed = self.rela_embed
-
-        
-        
-        self.path_gru = nn.GRUCell(self.hidden_dim, self.hidden_dim)
-        
-        
-        
-        self.depth_attention = nn.Sequential(
-            nn.Linear(self.hidden_dim * 3, self.hidden_dim),
-            nn.SiLU(),
-            nn.Linear(self.hidden_dim, 1, bias=False),
-        )
 
         self.query_projection = nn.Sequential(
             nn.Linear(self.hidden_dim * 2, self.hidden_dim),
@@ -565,34 +535,30 @@ class FMGNNReasoner(nn.Module):
         )
         return hidden + gate * local
 
-    def _recurrent_layer_update(
-        self,
-        proposal: torch.Tensor,
-        previous: torch.Tensor,
-        active: torch.Tensor,
-    ) -> torch.Tensor:
-        
-        updated = self.path_gru(proposal, previous)
-        updated = self.dropout(updated)
-        return updated * active.to(updated.dtype).unsqueeze(-1)
-
-    def _fuse_layer_states(
-        self,
-        layer_states,
-        q_rel: torch.Tensor,
-        nodes: torch.Tensor,
-    ) -> torch.Tensor:
-        
-        if not layer_states:
-            raise ValueError("at least one GNN layer state is required")
-        stacked = torch.stack(layer_states, dim=1)
-        query = self.rela_embed(q_rel)[nodes[:, 0]]
-        query = query.unsqueeze(1).expand(-1, stacked.size(1), -1)
-        depth_logits = self.depth_attention(
-            torch.cat([stacked, query, stacked * query], dim=-1)
-        ).squeeze(-1)
-        depth_weight = F.softmax(depth_logits, dim=1)
-        return torch.sum(depth_weight.unsqueeze(-1) * stacked, dim=1)
+    def _drop_message_edges(self, edges: torch.Tensor, mode: str) -> torch.Tensor:
+        if not (self.training and mode == "train" and self.dropedge_rate > 0.0):
+            return edges
+        if edges.numel() == 0:
+            return edges
+        is_fact_edge = edges[:, 2] < 2 * self.n_rel
+        if not torch.any(is_fact_edge):
+            return edges
+        facts = edges[is_fact_edge]
+        is_forward = facts[:, 2] < self.n_rel
+        canonical_relation = torch.where(is_forward, facts[:, 2], facts[:, 2] - self.n_rel)
+        canonical_head = torch.where(is_forward, facts[:, 1], facts[:, 3])
+        canonical_tail = torch.where(is_forward, facts[:, 3], facts[:, 1])
+        canonical_facts = torch.stack(
+            [facts[:, 0], canonical_relation, canonical_head, canonical_tail], dim=1
+        )
+        _, fact_group = torch.unique(canonical_facts, dim=0, return_inverse=True)
+        n_unique = int(fact_group.max().item()) + 1
+        retain_fact = torch.rand(
+            n_unique, device=edges.device, generator=self._dropedge_generator
+        ) >= self.dropedge_rate
+        keep = torch.ones(edges.size(0), dtype=torch.bool, device=edges.device)
+        keep[is_fact_edge] = retain_fact[fact_group]
+        return edges[keep]
 
     def encode_candidates(self, subs, rels, mode: str = "train"):
         batch_size = len(subs)
@@ -611,6 +577,7 @@ class FMGNNReasoner(nn.Module):
         edges = self.loader.get_subgraph_edges(
             nodes.detach().cpu().numpy(), batch_size, mode
         )
+        edges = self._drop_message_edges(edges, mode)
         boundary = torch.zeros((nodes.size(0), self.hidden_dim), device=device)
         head_mask = nodes[:, 1] == q_sub[nodes[:, 0]]
         if torch.any(head_mask):
@@ -618,15 +585,12 @@ class FMGNNReasoner(nn.Module):
             boundary[head_mask] = head_state[nodes[head_mask, 0]]
         hidden = boundary.clone()
         active = head_mask.clone()
-        layer_states = []
         for layer in self.layers:
-            proposal, active = layer(
+            hidden, active = layer(
                 q_rel, hidden, edges, boundary, active, nodes.size(0)
             )
-            hidden = self._recurrent_layer_update(proposal, hidden, active)
-            layer_states.append(hidden)
+            hidden = self.dropout(hidden)
 
-        hidden = self._fuse_layer_states(layer_states, q_rel, nodes)
         hidden = self._add_local_relation_context(
             q_rel, nodes, hidden, mode
         )
@@ -673,11 +637,6 @@ class FMGNNReasoner(nn.Module):
             )
             state = state + dt * velocity_mid
         return state
-
-
-
-
-
 
 
     def _node_scores(
@@ -780,16 +739,23 @@ class FMGNNReasoner(nn.Module):
         scores: torch.Tensor,
         labels: torch.Tensor,
         candidate_mask: torch.Tensor,
+        ignore_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        reached_labels = labels * candidate_mask.to(labels.dtype)
+        if ignore_mask is None:
+            ignore_mask = torch.zeros_like(labels, dtype=torch.bool)
+        else:
+            ignore_mask = ignore_mask.to(device=labels.device, dtype=torch.bool)
+        ignore_mask = ignore_mask & (labels <= 0)
+        effective_candidates = candidate_mask & ~ignore_mask
+        reached_labels = labels * effective_candidates.to(labels.dtype)
         valid = reached_labels.sum(dim=1) > 0
         if not torch.any(valid):
             return scores.sum() * 0.0
-        candidate_scores = scores.masked_fill(~candidate_mask, float("-inf"))
+        candidate_scores = scores.masked_fill(~effective_candidates, float("-inf"))
         log_prob = F.log_softmax(candidate_scores, dim=1)
         positive_count = reached_labels.sum(dim=1).clamp_min(1.0)
         row_loss = -(
-            reached_labels * log_prob.masked_fill(~candidate_mask, 0.0)
+            reached_labels * log_prob.masked_fill(~effective_candidates, 0.0)
         ).sum(dim=1)
         return (row_loss[valid] / positive_count[valid]).mean()
 
@@ -801,9 +767,15 @@ class FMGNNReasoner(nn.Module):
         temperature: float,
         num_negatives: int,
         hard_negative_ratio: float,
+        ignore_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if ignore_mask is None:
+            ignore_mask = torch.zeros_like(labels, dtype=torch.bool)
+        else:
+            ignore_mask = ignore_mask.to(device=labels.device, dtype=torch.bool)
+        ignore_mask = ignore_mask & (labels <= 0)
         positive = (labels > 0) & candidate_mask
-        negative = (labels <= 0) & candidate_mask
+        negative = (labels <= 0) & candidate_mask & ~ignore_mask
         valid = positive.any(dim=1) & negative.any(dim=1)
         if not torch.any(valid):
             return scores.sum() * 0.0
@@ -815,8 +787,6 @@ class FMGNNReasoner(nn.Module):
             dim=1,
         )
 
-        
-        
         
         count = min(int(num_negatives), row_scores.size(1))
         ratio = min(max(float(hard_negative_ratio), 0.0), 1.0)
@@ -863,13 +833,19 @@ class FMGNNReasoner(nn.Module):
         labels: torch.Tensor,
         candidate_mask: torch.Tensor,
         margin: float,
+        ignore_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         
         if scores.size(1) < 10:
             return scores.sum() * 0.0
 
+        if ignore_mask is None:
+            ignore_mask = torch.zeros_like(labels, dtype=torch.bool)
+        else:
+            ignore_mask = ignore_mask.to(device=labels.device, dtype=torch.bool)
+        ignore_mask = ignore_mask & (labels <= 0)
         positive = (labels > 0) & candidate_mask
-        negative = (labels <= 0) & candidate_mask
+        negative = (labels <= 0) & candidate_mask & ~ignore_mask
         negative_count = negative.sum(dim=1)
         valid_rows = positive.any(dim=1) & (negative_count >= 10)
         if not torch.any(valid_rows):
@@ -883,8 +859,6 @@ class FMGNNReasoner(nn.Module):
         ).indices[:, 9]
         tenth_negative = scores.gather(1, tenth_index.unsqueeze(1)).squeeze(1)
 
-        
-        
         
         outside_top10 = positive & valid_rows.unsqueeze(1) & (
             scores.detach() <= tenth_negative.unsqueeze(1)
@@ -900,11 +874,7 @@ class FMGNNReasoner(nn.Module):
     @staticmethod
     def vae_reconstruction_loss(state: CandidateState) -> torch.Tensor:
         target = state.hidden.detach()
-        squared_error = (state.recon_hidden - target).square()
-        if torch.any(state.corruption_mask):
-            mask = state.corruption_mask.to(squared_error.dtype)
-            return (squared_error * mask).sum() / mask.sum().clamp_min(1.0)
-        return squared_error.mean()
+        return (state.recon_hidden - target).square().mean()
 
     @staticmethod
     def kl_loss(state: CandidateState) -> torch.Tensor:
@@ -924,14 +894,23 @@ class FMGNNReasoner(nn.Module):
         return (row_sum / row_count).mean()
 
     def _answer_target_logits(
-        self, state: CandidateState, labels: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        self,
+        state: CandidateState,
+        labels: torch.Tensor,
+        ignore_mask: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         nodes = state.nodes
         row = nodes[:, 0]
         entity = nodes[:, 1]
         batch_size = labels.size(0)
         positive = labels[row, entity] > 0
-        negative = ~positive
+        if ignore_mask is None:
+            ignored_node = torch.zeros_like(positive)
+        else:
+            dense_ignore = ignore_mask.to(device=labels.device, dtype=torch.bool)
+            ignored_node = dense_ignore[row, entity] & ~positive
+        active_node = ~ignored_node
+        negative = ~positive & active_node
         dtype = state.z.dtype
         positive_count = scatter(
             positive.to(dtype), row, dim=0, dim_size=batch_size, reduce="sum"
@@ -944,59 +923,53 @@ class FMGNNReasoner(nn.Module):
         eps = self.target_negative_mass
         pos_prob = (1.0 - eps) / positive_count[row].clamp_min(1.0)
         neg_prob = eps / negative_count[row].clamp_min(1.0)
-        probability = torch.where(positive, pos_prob, neg_prob).clamp_min(1e-12)
-        target = probability.log().unsqueeze(-1)
-
+        probability = torch.where(
+            positive, pos_prob, torch.where(negative, neg_prob, torch.zeros_like(pos_prob))
+        )
+        log_probability = torch.where(
+            active_node, probability.clamp_min(1e-12).log(), torch.zeros_like(probability)
+        )
         row_sum = scatter(
-            target.squeeze(-1), row, dim=0, dim_size=batch_size, reduce="sum"
+            log_probability, row, dim=0, dim_size=batch_size, reduce="sum"
         )
         row_count = scatter(
-            torch.ones_like(target.squeeze(-1)),
-            row,
-            dim=0,
-            dim_size=batch_size,
-            reduce="sum",
+            active_node.to(dtype), row, dim=0, dim_size=batch_size, reduce="sum"
         ).clamp_min(1.0)
-        target = target - (row_sum / row_count)[row].unsqueeze(-1)
-        target = target.clamp(min=-12.0, max=12.0)
-        return target, positive, negative, valid_rows
+        target = log_probability - (row_sum / row_count)[row]
+        target = target.clamp(min=-12.0, max=12.0).unsqueeze(-1)
+        target = target * active_node.to(dtype).unsqueeze(-1)
+        return target, positive, negative, valid_rows, active_node
 
     def score_fm_loss(
-        self, state: CandidateState, labels: torch.Tensor
+        self,
+        state: CandidateState,
+        labels: torch.Tensor,
+        ignore_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.disable_fm or self.static_scorer:
             zero = state.scores.sum() * 0.0
             return zero, zero
         row = state.nodes[:, 0]
         batch_size = labels.size(0)
-        target, positive, negative, valid_rows = self._answer_target_logits(
-            state, labels
+        target, positive, negative, valid_rows, active_node = self._answer_target_logits(
+            state, labels, ignore_mask=ignore_mask
         )
         if not torch.any(valid_rows):
             zero = state.scores.sum() * 0.0
             return zero, zero
 
-        positive_count = scatter(
-            positive.to(target.dtype),
+        candidate_count = scatter(
+            active_node.to(target.dtype),
             row,
             dim=0,
             dim_size=batch_size,
             reduce="sum",
-        )
-        negative_count = scatter(
-            negative.to(target.dtype),
-            row,
-            dim=0,
-            dim_size=batch_size,
-            reduce="sum",
-        )
-        positive_weight = 0.5 / positive_count[row].clamp_min(1.0)
-        negative_weight = 0.5 / negative_count[row].clamp_min(1.0)
-        node_weight = torch.where(positive, positive_weight, negative_weight)
+        ).clamp_min(1.0)
+        node_weight = candidate_count[row].reciprocal()
         node_weight = node_weight * valid_rows[row].to(node_weight.dtype)
+        node_weight = node_weight * active_node.to(node_weight.dtype)
 
         if self.ablate_direct_predictor:
-            
             
             
             node_loss = (state.x1 - target).square().squeeze(-1)
@@ -1060,10 +1033,23 @@ class FMGNNReasoner(nn.Module):
         labels,
         mode: str,
         weights: Dict[str, float],
+        ignore_mask: Optional[torch.Tensor] = None,
     ):
         labels = torch.as_tensor(
             labels, dtype=torch.float32, device=self.rela_embed.weight.device
         )
+        if ignore_mask is None:
+            ignore_mask = torch.zeros_like(labels, dtype=torch.bool)
+        else:
+            ignore_mask = torch.as_tensor(
+                ignore_mask, dtype=torch.bool, device=labels.device
+            )
+            if ignore_mask.shape != labels.shape:
+                raise ValueError(
+                    f"ignore_mask shape {tuple(ignore_mask.shape)} does not match "
+                    f"labels shape {tuple(labels.shape)}"
+                )
+        ignore_mask = ignore_mask & (labels <= 0)
         state = self.forward(
             subs,
             rels,
@@ -1072,7 +1058,9 @@ class FMGNNReasoner(nn.Module):
             return_aux=True,
             path_samples=1,
         )
-        rank_loss = self.ranking_loss(state.scores, labels, state.candidate_mask)
+        rank_loss = self.ranking_loss(
+            state.scores, labels, state.candidate_mask, ignore_mask=ignore_mask
+        )
         contrastive = self.contrastive_loss(
             state.scores,
             labels,
@@ -1080,12 +1068,14 @@ class FMGNNReasoner(nn.Module):
             weights.get("temperature", 1.0),
             int(weights.get("num_negatives", 64)),
             float(weights.get("hard_negative_ratio", 0.0)),
+            ignore_mask=ignore_mask,
         )
         top10 = self.top10_boundary_loss(
             state.scores,
             labels,
             state.candidate_mask,
             float(weights.get("top10_margin", 0.10)),
+            ignore_mask=ignore_mask,
         )
         vae_rec = (
             state.scores.sum() * 0.0
@@ -1097,7 +1087,7 @@ class FMGNNReasoner(nn.Module):
             if self.ablate_plain_encoder or self.deterministic_vae
             else self.kl_loss(state)
         )
-        fm, _ = self.score_fm_loss(state, labels)
+        fm, _ = self.score_fm_loss(state, labels, ignore_mask=ignore_mask)
         total = (
             weights.get("rec", 1.0) * rank_loss
             + weights.get("con", 1.0) * contrastive

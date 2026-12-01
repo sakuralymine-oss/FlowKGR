@@ -1,5 +1,3 @@
-
-
 import argparse
 import os
 import random
@@ -23,8 +21,6 @@ DATASET_CONFIG = {
     "fb15k-237": (0.0009, 0.9938, 0.000080, 48, 5, 0.0391, "idd", 6, 400),
     "nell": (0.0011, 0.9938, 0.000089, 128, 64, 0.2593, "idd", 10, 400),
     "YAGO": (0.0010, 0.9950, 0.000100, 64, 2, 0.1946, "relu", 5, 200),
-    
-    
     
     
     "WN18RR_v1": (0.0058, 0.9912, 0.000023, 64, 3, 0.2, "idd", 50, 0.8, 7),
@@ -130,6 +126,16 @@ DATASET_RUN_CONFIG = {
 }
 
 
+INDUCTIVE_SPLIT_DEFAULTS = {
+    "fb237_v1": {"inductive_fact_supervision_ratio": 0.10, "dropedge_rate": 0.05},
+    "fb237_v2": {"epochs": 80, "lr": 0.003},
+    "nell_v1": {"dropedge_rate": 0.05},
+    "nell_v2": {"epochs": 100},
+    "nell_v3": {"inductive_fact_supervision_ratio": 0.10, "dropedge_rate": 0.05},
+    "nell_v4": {"inductive_fact_supervision_ratio": 0.10, "dropedge_rate": 0.05},
+}
+
+
 RUNTIME_DEFAULTS = {
     "epochs": 80,
     "eval_interval": 1,
@@ -168,10 +174,6 @@ def config_dataset_name(name):
     return name if name in DATASET_CONFIG else base_dataset_name(name)
 
 
-
-
-
-
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Candidate denoising VAE conditioning uniform-to-answer score FM"
@@ -193,6 +195,10 @@ def parse_args():
     parser.add_argument("--layers", type=int, default=None)
     parser.add_argument("--topk", type=float, default=None)
     parser.add_argument("--dropout", type=float, default=None)
+    parser.add_argument(
+        "--dropedge_rate", type=float, default=None,
+        help="training-only paired DropEdge rate for GNN messages",
+    )
     parser.add_argument("--batch_size", type=int, default=None)
     parser.add_argument("--fact_ratio", type=float, default=None)
     parser.add_argument(
@@ -202,6 +208,13 @@ def parse_args():
     )
     parser.add_argument("--ppr_alpha", type=float, default=None)
     parser.add_argument("--ppr_iterations", type=int, default=None)
+    parser.add_argument(
+        "--inductive_fact_supervision_ratio",
+        type=float,
+        default=None,
+        help="fraction of training-graph facts held out as additional forward queries; "
+             "training support rotates every ten epochs, validation/test graphs stay fixed",
+    )
     parser.add_argument(
         "--local_relation_context",
         action=argparse.BooleanOptionalAction,
@@ -248,8 +261,8 @@ def parse_args():
             "overwrite each other"
         ),
     )
-    parser.add_argument("--fm_source_power", type=float, default=2.0)
-    parser.add_argument("--fm_source_fraction", type=float, default=0.50)
+    parser.add_argument("--fm_source_power", type=float, default=1.0)
+    parser.add_argument("--fm_source_fraction", type=float, default=0.0)
     parser.add_argument("--target_negative_mass", type=float, default=0.05)
     parser.add_argument(
         "--deterministic_vae",
@@ -279,6 +292,39 @@ def parse_args():
             "deterministic encoder using the same candidate inputs"
         ),
     )
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument(
+        "--reciprocal_eval",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "use bidirectional reciprocal query scoring (and paired DropEdge "
+            "test-time averaging when dropedge_rate > 0) during final/eval_only "
+            "inductive evaluation (default: enabled for --inductive)"
+        ),
+    )
+    parser.add_argument(
+        "--snapshot_k",
+        type=int,
+        default=None,
+        help=(
+            "number of top validation-selected diverse epoch snapshots from the "
+            "same run to fuse in probability space at final evaluation "
+            "(default: 3 for --inductive, 1 for transductive)"
+        ),
+    )
+    parser.add_argument(
+        "--snapshot_min_gap",
+        type=int,
+        default=0,
+        help="minimum epoch separation between selected snapshots (0 = auto)",
+    )
+    parser.add_argument(
+        "--snapshot_max_drop",
+        type=float,
+        default=0.025,
+        help="maximum validation MRR drop below best epoch allowed for secondary snapshots",
+    )
     parser.add_argument("--unreached_score", type=float, default=-1e9)
     parser.add_argument("--grad_clip", type=float, default=1.0)
     parser.add_argument("--checkpoint", type=str, default=None)
@@ -292,7 +338,9 @@ def parse_args():
     if args.data_path_pos and args.data_path:
         if os.path.normpath(args.data_path_pos) != os.path.normpath(args.data_path):
             parser.error("use either positional data_path or --data_path, not both")
-    args.data_path = args.data_path or args.data_path_pos or "./data/WN18RR/"
+    args.data_path = os.path.normpath(
+        args.data_path or args.data_path_pos or "./data/WN18RR"
+    )
     eval_path_samples_was_explicit = args.eval_path_samples is not None
     name = dataset_name(args.data_path)
     config_name = config_dataset_name(name)
@@ -304,15 +352,35 @@ def parse_args():
             batch_size=split_config[7],
             topk=split_config[8],
         )
+    if args.inductive:
+        dataset_defaults.update(INDUCTIVE_SPLIT_DEFAULTS.get(name, {}))
     for key, fallback in RUNTIME_DEFAULTS.items():
         if getattr(args, key) is None:
             setattr(args, key, dataset_defaults.get(key, fallback))
+    if args.lr is None and "lr" in dataset_defaults:
+        args.lr = dataset_defaults["lr"]
+    if args.dropedge_rate is None:
+        args.dropedge_rate = float(dataset_defaults.get("dropedge_rate", 0.0))
+    if args.inductive_fact_supervision_ratio is None:
+        args.inductive_fact_supervision_ratio = float(
+            dataset_defaults.get("inductive_fact_supervision_ratio", 0.0)
+        )
     if args.inductive:
         args.remove_1hop_edges = False
         if not eval_path_samples_was_explicit:
-            args.eval_path_samples = 8
+            args.eval_path_samples = 1
     if args.ema is None:
         args.ema = bool(args.inductive)
+    if args.snapshot_k is None:
+        args.snapshot_k = 3 if args.inductive else 1
+    if args.lr is not None and args.lr <= 0.0:
+        parser.error("--lr must be positive")
+    if args.snapshot_k < 1:
+        parser.error("--snapshot_k must be at least 1")
+    if args.snapshot_min_gap < 0:
+        parser.error("--snapshot_min_gap must be non-negative")
+    if args.snapshot_max_drop < 0.0:
+        parser.error("--snapshot_max_drop must be non-negative")
     if not args.inductive:
         
         
@@ -320,8 +388,14 @@ def parse_args():
         args.con_hard_ramp_fraction = 0.0
         args.con_hard_final_ratio = 1.0
 
+    if not 0.0 <= args.inductive_fact_supervision_ratio < 1.0:
+        parser.error("--inductive_fact_supervision_ratio must be in [0, 1)")
+    if args.inductive_fact_supervision_ratio and not args.inductive:
+        parser.error("--inductive_fact_supervision_ratio requires --inductive")
     if args.dropout is not None and not 0.0 <= args.dropout < 1.0:
         parser.error("--dropout must be in [0, 1)")
+    if not 0.0 <= args.dropedge_rate < 1.0:
+        parser.error("--dropedge_rate must be in [0, 1)")
     if args.con_temperature <= 0:
         parser.error("--con_temperature must be positive")
     if args.ode_steps < 1 or args.eval_path_samples < 1 or args.layers < 1:
@@ -396,10 +470,6 @@ def parse_args():
     return args
 
 
-
-
-
-
 def build_options(args, loader):
     name = dataset_name(args.data_path)
     config_name = config_dataset_name(name)
@@ -408,7 +478,7 @@ def build_options(args, loader):
     config = DATASET_CONFIG[config_name]
     lr, decay, weight_decay, hidden, attn, dropout, act, batch, topk = config[:9]
     opts = Options()
-    opts.lr = lr
+    opts.lr = lr if args.lr is None else args.lr
     opts.decay_rate = decay
     opts.lamb = weight_decay
     opts.hidden_dim = hidden
@@ -456,11 +526,32 @@ def build_options(args, loader):
         "ablate_plain_encoder",
         "inductive",
         "local_relation_context",
+        "dropedge_rate",
+        "reciprocal_eval",
+        "snapshot_k",
         "unreached_score",
         "grad_clip",
     ):
         setattr(opts, key, getattr(args, key))
     return opts
+
+
+def _select_diverse_snapshots(pool, max_k: int, min_gap: int, max_drop: float):
+    if not pool or max_k <= 1:
+        return pool[:1]
+    ordered = sorted(
+        pool, key=lambda item: (item["valid_mrr"], item["epoch"]), reverse=True
+    )
+    selected = [ordered[0]]
+    floor = ordered[0]["valid_mrr"] - float(max_drop)
+    for cand in ordered[1:]:
+        if len(selected) >= max_k:
+            break
+        if cand["valid_mrr"] < floor:
+            continue
+        if all(abs(cand["epoch"] - s["epoch"]) >= min_gap for s in selected):
+            selected.append(cand)
+    return selected
 
 
 def main():
@@ -488,6 +579,7 @@ def main():
             n_batch=default_batch,
             ppr_alpha=args.ppr_alpha,
             ppr_iterations=args.ppr_iterations,
+            fact_supervision_ratio=args.inductive_fact_supervision_ratio,
         )
     else:
         loader = DataLoader(
@@ -505,7 +597,6 @@ def main():
     run_tag = f"candidate_vae_condscorefm_nbf{opts.n_layer}"
     if args.inductive:
         run_tag += "_inductive"
-        run_tag += "_qrelgru_multidepth"
     if args.inductive:
         run_tag += "_negcurr"
         weight_tag = f"{args.top10_loss_weight:.2f}".replace(".", "p")
@@ -513,6 +604,9 @@ def main():
         run_tag += f"_h10b{weight_tag}m{margin_tag}"
     if args.local_relation_context:
         run_tag += "_localrel"
+    if args.dropedge_rate > 0.0:
+        dropedge_tag = f"{args.dropedge_rate:.3f}".rstrip("0").rstrip(".").replace(".", "p")
+        run_tag += f"_dropedge{dropedge_tag}"
     if args.ema:
         ema_tag = f"{args.ema_decay:.4f}".rstrip("0").rstrip(".").replace(".", "p")
         run_tag += f"_ema{ema_tag}_mc{args.eval_path_samples}"
@@ -546,10 +640,10 @@ def main():
         model.load_checkpoint_weights(saved, resume=False)
         parts = []
         if args.eval_split in ("valid", "both"):
-            metrics = model.evaluate_split("valid")
+            metrics = model.evaluate_split("valid", use_snapshots=True)
             parts.append(model.format_metrics("VALID", metrics))
         if args.eval_split in ("test", "both"):
-            metrics = model.evaluate_split("test")
+            metrics = model.evaluate_split("test", use_snapshots=True)
             parts.append(model.format_metrics("TEST", metrics))
         print("\t".join(parts))
         return
@@ -558,6 +652,7 @@ def main():
     best_epoch = -1
     best_valid = ""
     start_epoch = 1
+    snapshot_pool = []
     if args.resume:
         if not os.path.exists(checkpoint):
             raise FileNotFoundError(f"checkpoint not found for --resume: {checkpoint}")
@@ -571,16 +666,58 @@ def main():
         best_mrr = float(saved.get("valid_mrr", -1.0))
         best_valid = str(saved.get("valid_str", ""))
         start_epoch = best_epoch + 1
+        if args.inductive and args.snapshot_k > 1:
+            saved_snaps = saved.get("snapshot_state_dicts") or []
+            saved_epochs = saved.get("snapshot_epochs") or []
+            saved_mrrs = saved.get("snapshot_valid_mrrs") or []
+            if saved_snaps and len(saved_snaps) == len(saved_epochs) == len(saved_mrrs):
+                for ep, mrr_val, sd in zip(saved_epochs, saved_mrrs, saved_snaps):
+                    snapshot_pool.append(
+                        {
+                            "epoch": int(ep),
+                            "valid_mrr": float(mrr_val),
+                            "state_dict": {
+                                k: v.detach().cpu().clone() for k, v in sd.items()
+                            },
+                        }
+                    )
+            elif best_epoch > 0 and best_mrr >= 0.0 and "model_state_dict" in saved:
+                snapshot_pool.append(
+                    {
+                        "epoch": best_epoch,
+                        "valid_mrr": best_mrr,
+                        "state_dict": {
+                            k: v.detach().cpu().clone()
+                            for k, v in saved["model_state_dict"].items()
+                        },
+                    }
+                )
 
     for epoch in range(start_epoch, args.epochs + 1):
         train_loss = model.train_batch(epoch)
         if epoch % args.eval_interval != 0:
             print(f"[EPOCH {epoch}] LOSS:{train_loss:.4f}")
             continue
-        valid_metrics = model.evaluate_split("valid")
+        valid_metrics = model.evaluate_split(
+            "valid", use_reciprocal=False, use_snapshots=False
+        )
         valid_str = model.format_metrics("VALID", valid_metrics)
         epoch_line = f"[EPOCH {epoch}] LOSS:{train_loss:.4f}\t{valid_str}"
         print(epoch_line)
+        if args.inductive and args.snapshot_k > 1:
+            snapshot_pool.append(
+                {
+                    "epoch": int(epoch),
+                    "valid_mrr": float(valid_metrics[0]),
+                    "state_dict": model.export_eval_state_cpu(),
+                }
+            )
+            if len(snapshot_pool) > 16:
+                snapshot_pool.sort(
+                    key=lambda item: (item["valid_mrr"], item["epoch"]),
+                    reverse=True,
+                )
+                snapshot_pool = snapshot_pool[:16]
         if valid_metrics[0] > best_mrr:
             best_mrr = valid_metrics[0]
             best_epoch = epoch
@@ -599,10 +736,49 @@ def main():
     if best_epoch < 0:
         raise RuntimeError("no validation checkpoint was produced")
     saved = torch.load(checkpoint, map_location=f"cuda:{args.gpu}")
-    model.load_checkpoint_weights(saved, resume=True)
-    test_metrics = model.evaluate_split("test")
+    use_snaps = False
+    final_valid_str = best_valid
+    if args.inductive and args.snapshot_k > 1 and len(snapshot_pool) >= 2:
+        min_gap = (
+            args.snapshot_min_gap
+            if args.snapshot_min_gap > 0
+            else max(3, args.epochs // 8)
+        )
+        selected = _select_diverse_snapshots(
+            snapshot_pool, args.snapshot_k, min_gap, args.snapshot_max_drop
+        )
+        if len(selected) >= 2:
+            saved["snapshot_state_dicts"] = [item["state_dict"] for item in selected]
+            saved["snapshot_epochs"] = [item["epoch"] for item in selected]
+            saved["snapshot_valid_mrrs"] = [item["valid_mrr"] for item in selected]
+            model.load_checkpoint_weights(saved, resume=False)
+            single_valid = model.evaluate_split("valid", use_snapshots=False)
+            snap_valid = model.evaluate_split("valid", use_snapshots=True)
+            if snap_valid[0] >= single_valid[0]:
+                use_snaps = True
+                final_valid_str = model.format_metrics("VALID", snap_valid)
+                torch.save(saved, checkpoint)
+            else:
+                saved.pop("snapshot_state_dicts", None)
+                saved.pop("snapshot_epochs", None)
+                saved.pop("snapshot_valid_mrrs", None)
+                model.snapshot_states = []
+                final_valid_str = model.format_metrics("VALID", single_valid)
+        else:
+            model.load_checkpoint_weights(saved, resume=False)
+            if model.reciprocal_eval:
+                final_valid_str = model.format_metrics(
+                    "VALID", model.evaluate_split("valid", use_snapshots=False)
+                )
+    else:
+        model.load_checkpoint_weights(saved, resume=False)
+        if args.inductive and model.reciprocal_eval:
+            final_valid_str = model.format_metrics(
+                "VALID", model.evaluate_split("valid", use_snapshots=False)
+            )
+    test_metrics = model.evaluate_split("test", use_snapshots=use_snaps)
     test_str = model.format_metrics("TEST", test_metrics)
-    print(f"[FINAL BEST EPOCH {best_epoch}] {best_valid}\t{test_str}")
+    print(f"[FINAL BEST EPOCH {best_epoch}] {final_valid_str}\t{test_str}")
 
 
 if __name__ == "__main__":
