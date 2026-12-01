@@ -1,4 +1,4 @@
-# FMGNN
+# FlowKGR
 
 Code for transductive and fully inductive knowledge graph reasoning with a query-conditioned GNN, candidate denoising VAE, and score flow matching.
 
