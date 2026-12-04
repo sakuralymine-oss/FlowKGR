@@ -1,4 +1,6 @@
 import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import Dict
 
@@ -29,27 +31,100 @@ class BaseModel:
         self.ema_state = {}
         if self.ema_enabled:
             self._reset_ema_state()
-        self.inductive = bool(getattr(args, "inductive", False))
-        reciprocal_opt = getattr(args, "reciprocal_eval", None)
-        self.reciprocal_eval = (
-            self.inductive if reciprocal_opt is None else bool(reciprocal_opt)
-        )
-        self.snapshot_k = max(
-            int(getattr(args, "snapshot_k", 3 if self.inductive else 1)), 1
-        )
-        self.snapshot_states = []
+        raw_devices = getattr(args, "devices", None)
+        self.devices = list(raw_devices) if raw_devices else [args.device]
+        self.multi_gpu = len(self.devices) > 1
+        if self.multi_gpu:
+            self._loader_lock = threading.Lock()
+            self.loader._thread_lock = self._loader_lock
+            self.replicas = [self.model]
+            for dev in self.devices[1:]:
+                with torch.cuda.device(dev):
+                    self.replicas.append(FMGNNReasoner(args, loader).to(dev))
+            self._pool = ThreadPoolExecutor(max_workers=len(self.devices))
+        else:
+            self.replicas = [self.model]
+            self._pool = None
 
-    def export_eval_state_cpu(self):
-        source = self.ema_state if self.ema_enabled else self.model.state_dict()
-        return {
-            name: value.detach().cpu().clone() for name, value in source.items()
-        }
+    @torch.no_grad()
+    def _sync_replicas(self, train_mode: bool):
+        self.model.train(train_mode)
+        if not self.multi_gpu:
+            return
+        torch.cuda.synchronize(self.params.device)
+        primary_params = list(self.model.parameters())
+        primary_buffers = list(self.model.buffers())
+        for dev, replica in zip(self.devices[1:], self.replicas[1:]):
+            with torch.cuda.device(dev):
+                for p_dst, p_src in zip(replica.parameters(), primary_params):
+                    p_dst.copy_(p_src.to(dev, non_blocking=True))
+                for b_dst, b_src in zip(replica.buffers(), primary_buffers):
+                    b_dst.copy_(b_src.to(dev, non_blocking=True))
+                replica.train(train_mode)
+                torch.cuda.synchronize(dev)
+
+    def _split_batch(self, subs, rels, labels=None, ignore_mask=None):
+        total = len(subs)
+        n_shards = min(len(self.devices), total)
+        bounds = np.linspace(0, total, n_shards + 1, dtype=np.int64)
+        shards = []
+        for idx in range(n_shards):
+            s, e = int(bounds[idx]), int(bounds[idx + 1])
+            if s >= e:
+                continue
+            shards.append(
+                (
+                    idx,
+                    subs[s:e],
+                    rels[s:e],
+                    None if labels is None else labels[s:e],
+                    None if ignore_mask is None else ignore_mask[s:e],
+                )
+            )
+        return shards
+
+    def _eval_batch_scores(self, subs, rels, data: str) -> np.ndarray:
+        if not self.multi_gpu or len(subs) < 2:
+            return (
+                self.model(
+                    subs,
+                    rels,
+                    mode=data,
+                    sample_z=False,
+                    return_aux=False,
+                )
+                .detach()
+                .cpu()
+                .numpy()
+            )
+        shards = self._split_batch(subs, rels)
+
+        def _run_eval(shard):
+            idx, s_i, r_i, _, _ = shard
+            dev = self.devices[idx]
+            replica = self.replicas[idx]
+            with torch.cuda.device(dev):
+                out = (
+                    replica(
+                        s_i,
+                        r_i,
+                        mode=data,
+                        sample_z=False,
+                        return_aux=False,
+                    )
+                    .detach()
+                    .cpu()
+                    .numpy()
+                )
+            return out
+
+        parts = list(self._pool.map(_run_eval, shards))
+        return np.concatenate(parts, axis=0)
 
     def _reset_ema_state(self, source_state=None):
         source_state = self.model.state_dict() if source_state is None else source_state
         self.ema_state = {
-            name: value.detach().to(self.params.device).clone()
-            for name, value in source_state.items()
+            name: value.detach().clone() for name, value in source_state.items()
         }
 
     @torch.no_grad()
@@ -87,26 +162,6 @@ class BaseModel:
         if self.ema_enabled:
             self._reset_ema_state(saved["model_state_dict"])
             self.ema_updates = int(saved.get("ema_updates", 0))
-        raw_snaps = saved.get("snapshot_state_dicts") or []
-        self.snapshot_states = [
-            {name: value.detach().cpu().clone() for name, value in snap.items()}
-            for snap in raw_snaps[: self.snapshot_k]
-        ]
-
-    @contextmanager
-    def _eval_rng_context(self, data: str):
-        device_index = (
-            self.params.device.index if self.params.device.type == "cuda" else None
-        )
-        devices = [] if device_index is None else [device_index]
-        with torch.random.fork_rng(devices=devices):
-            eval_seed = int(getattr(self.params, "seed", 1234)) + (
-                100_003 if data == "valid" else 200_003
-            )
-            torch.manual_seed(eval_seed)
-            if device_index is not None:
-                torch.cuda.manual_seed(eval_seed)
-            yield
 
     @contextmanager
     def _evaluation_context(self, data: str):
@@ -118,8 +173,16 @@ class BaseModel:
             }
             self.model.load_state_dict(self.ema_state, strict=True)
 
+        devices = [d.index for d in self.devices if d.type == "cuda"]
         try:
-            with self._eval_rng_context(data):
+            with torch.random.fork_rng(devices=devices):
+                eval_seed = int(getattr(self.params, "seed", 1234)) + (
+                    100_003 if data == "valid" else 200_003
+                )
+                torch.manual_seed(eval_seed)
+                for dev_idx in devices:
+                    with torch.cuda.device(dev_idx):
+                        torch.cuda.manual_seed(eval_seed)
                 yield
         finally:
             if raw_state is not None:
@@ -201,323 +264,74 @@ class BaseModel:
                 subs, rels, labels = batch
                 ignore_mask = None
             self.optimizer.zero_grad(set_to_none=True)
-            losses = self.model.compute_losses(
-                subs, rels, labels, mode="train", weights=self.loss_weights,
-                ignore_mask=ignore_mask,
-            )
-            loss = losses["loss"]
-            if not torch.isfinite(loss):
-                raise RuntimeError(
-                    f"non-finite loss at batch {batch_id}: {loss.item()}"
+            if not self.multi_gpu or len(subs) < 2:
+                losses = self.model.compute_losses(
+                    subs, rels, labels, mode="train", weights=self.loss_weights,
+                    ignore_mask=ignore_mask,
                 )
-            loss.backward()
+                loss = losses["loss"]
+                if not torch.isfinite(loss):
+                    raise RuntimeError(
+                        f"non-finite loss at batch {batch_id}: {loss.item()}"
+                    )
+                loss.backward()
+                batch_loss_val = loss.detach().item()
+            else:
+                for replica in self.replicas[1:]:
+                    replica.zero_grad(set_to_none=True)
+                self._sync_replicas(train_mode=True)
+                shards = self._split_batch(subs, rels, labels, ignore_mask)
+                total_bs = float(len(subs))
+
+                def _run_train_shard(shard):
+                    idx, s_i, r_i, l_i, ign_i = shard
+                    dev = self.devices[idx]
+                    replica = self.replicas[idx]
+                    scale = float(len(s_i)) / total_bs
+                    with torch.cuda.device(dev):
+                        losses_i = replica.compute_losses(
+                            s_i,
+                            r_i,
+                            l_i,
+                            mode="train",
+                            weights=self.loss_weights,
+                            ignore_mask=ign_i,
+                        )
+                        loss_i = losses_i["loss"]
+                        if not torch.isfinite(loss_i):
+                            raise RuntimeError(
+                                f"non-finite loss at batch {batch_id} on {dev}: {loss_i.item()}"
+                            )
+                        (loss_i * scale).backward()
+                        torch.cuda.synchronize(dev)
+                        return loss_i.detach().item() * scale
+
+                shard_losses = list(self._pool.map(_run_train_shard, shards))
+                batch_loss_val = float(sum(shard_losses))
+                for idx in range(1, len(shards)):
+                    for p_dst, p_src in zip(
+                        self.model.parameters(), self.replicas[idx].parameters()
+                    ):
+                        if p_src.grad is not None:
+                            g = p_src.grad.to(self.params.device, non_blocking=True)
+                            if p_dst.grad is None:
+                                p_dst.grad = g
+                            else:
+                                p_dst.grad.add_(g)
+                torch.cuda.synchronize(self.params.device)
+
             torch.nn.utils.clip_grad_norm_(
                 self.model.parameters(), self.params.grad_clip
             )
             self.optimizer.step()
             self._update_ema()
-            total_loss += loss.detach().item()
+            total_loss += batch_loss_val
 
         self.loader.shuffle_train()
         self.scheduler.step()
         return total_loss / max(n_batch, 1)
 
-    @staticmethod
-    def _logmeanexp_scores(score_views) -> np.ndarray:
-        stacked = np.stack(score_views, axis=0).astype(np.float64)
-        max_val = np.max(stacked, axis=0)
-        unreached = max_val <= -1e8
-        safe_max = np.where(unreached, 0.0, max_val)
-        shifted = np.where(unreached[None, ...], 0.0, stacked - safe_max[None, ...])
-        lme = safe_max + np.log(np.mean(np.exp(shifted), axis=0))
-        lme = np.where(unreached, stacked[0], lme)
-        return lme.astype(np.float32)
-
-    def _drop_eval_edges(
-        self,
-        edges: torch.Tensor,
-        drop_rate: float,
-        generator: torch.Generator,
-    ) -> torch.Tensor:
-        if drop_rate <= 0.0 or edges.numel() == 0:
-            return edges
-        n_rel = int(self.loader.n_rel)
-        is_fact_edge = edges[:, 2] < 2 * n_rel
-        if not torch.any(is_fact_edge):
-            return edges
-        facts = edges[is_fact_edge]
-        is_forward = facts[:, 2] < n_rel
-        canonical_rel = torch.where(is_forward, facts[:, 2], facts[:, 2] - n_rel)
-        canonical_head = torch.where(is_forward, facts[:, 1], facts[:, 3])
-        canonical_tail = torch.where(is_forward, facts[:, 3], facts[:, 1])
-        canonical_facts = torch.stack(
-            [facts[:, 0], canonical_rel, canonical_head, canonical_tail], dim=1
-        )
-        _, fact_group = torch.unique(canonical_facts, dim=0, return_inverse=True)
-        n_unique = int(fact_group.max().item()) + 1
-        retain_fact = (
-            torch.rand(n_unique, device=edges.device, generator=generator) >= drop_rate
-        )
-        keep = torch.ones(edges.size(0), dtype=torch.bool, device=edges.device)
-        keep[is_fact_edge] = retain_fact[fact_group]
-        return edges[keep]
-
-    @contextmanager
-    def _eval_dropedge_context(self, drop_rate: float, seed: int):
-        if drop_rate <= 0.0:
-            yield
-            return
-        orig_get_edges = self.loader.get_subgraph_edges
-        gen = torch.Generator(device=self.params.device)
-        gen.manual_seed(int(seed))
-
-        def wrapped_get_edges(nodes, batch_size, mode="train"):
-            edges = orig_get_edges(nodes, batch_size, mode)
-            return self._drop_eval_edges(edges, drop_rate, gen)
-
-        self.loader.get_subgraph_edges = wrapped_get_edges
-        try:
-            yield
-        finally:
-            self.loader.get_subgraph_edges = orig_get_edges
-
-    def _forward_eval_scores(
-        self, subs: np.ndarray, rels: np.ndarray, data: str, batch_id: int
-    ) -> np.ndarray:
-        drop_rate = float(getattr(self.params, "dropedge_rate", 0.0))
-        clean = self.model(
-            subs,
-            rels,
-            mode=data,
-            sample_z=False,
-            return_aux=False,
-        ).detach().cpu().numpy()
-        if drop_rate <= 0.0:
-            return clean
-        views = [clean]
-        base_seed = (
-            int(getattr(self.params, "seed", 1234))
-            + (300_007 if data == "valid" else 400_009)
-            + batch_id * 97
-        )
-        for view_idx in range(1, 5):
-            with self._eval_dropedge_context(drop_rate, base_seed + view_idx * 9_137):
-                perturbed = self.model(
-                    subs,
-                    rels,
-                    mode=data,
-                    sample_z=False,
-                    return_aux=False,
-                ).detach().cpu().numpy()
-            views.append(perturbed)
-        return self._logmeanexp_scores(views)
-
-    def _prepare_reciprocal_requests(
-        self,
-        all_subs: np.ndarray,
-        all_rels: np.ndarray,
-        all_scores: np.ndarray,
-        top_m: int = 64,
-    ):
-        n_queries = all_scores.shape[0]
-        n_rel = int(self.loader.n_rel)
-        reached_floor = -1e8
-        top_cands_list = []
-        rev_requests = {}
-
-        for q_idx in range(n_queries):
-            row_scores = all_scores[q_idx]
-            reached_idx = np.flatnonzero(row_scores > reached_floor)
-            if reached_idx.size <= 1:
-                top_cands_list.append(None)
-                continue
-            k = min(int(top_m), int(reached_idx.size))
-            reached_vals = row_scores[reached_idx]
-            if k < reached_idx.size:
-                part = np.argpartition(-reached_vals, kth=k - 1)[:k]
-                top_idx = reached_idx[part]
-            else:
-                top_idx = reached_idx
-            top_cands_list.append(top_idx)
-
-            h = int(all_subs[q_idx])
-            r = int(all_rels[q_idx])
-            r_inv = r + n_rel if r < n_rel else r - n_rel
-            for pos, t in enumerate(top_idx):
-                key = (int(t), r_inv)
-                req = rev_requests.get(key)
-                if req is None:
-                    rev_requests[key] = [(q_idx, pos, h)]
-                else:
-                    req.append((q_idx, pos, h))
-
-        return top_cands_list, rev_requests
-
-    def _collect_reverse_scores(self, top_cands_list, rev_requests, data: str):
-        reached_floor = -1e8
-        bwd_buf = [
-            None if cands is None else np.full(len(cands), -1e9, dtype=np.float32)
-            for cands in top_cands_list
-        ]
-        unique_keys = list(rev_requests.keys())
-        n_unique = len(unique_keys)
-        n_rev_batch = math.ceil(n_unique / self.n_batch)
-        for batch_id in range(n_rev_batch):
-            start = batch_id * self.n_batch
-            end = min(n_unique, start + self.n_batch)
-            chunk = unique_keys[start:end]
-            rev_subs = np.asarray([item[0] for item in chunk], dtype=np.int64)
-            rev_rels = np.asarray([item[1] for item in chunk], dtype=np.int64)
-            rev_scores = self.model(
-                rev_subs,
-                rev_rels,
-                mode=data,
-                sample_z=False,
-                return_aux=False,
-            ).detach().cpu().numpy()
-            for local_i, key in enumerate(chunk):
-                rev_row = rev_scores[local_i]
-                for q_idx, pos, h in rev_requests[key]:
-                    val = float(rev_row[h])
-                    if val > reached_floor:
-                        bwd_buf[q_idx][pos] = val
-        return bwd_buf
-
-    @staticmethod
-    def _apply_reciprocal_fusion(
-        all_scores: np.ndarray,
-        top_cands_list,
-        bwd_buf,
-        beta: float = 0.35,
-    ) -> np.ndarray:
-        reached_floor = -1e8
-        n_ent = all_scores.shape[1]
-        reranked = all_scores.copy()
-        for q_idx, top_idx in enumerate(top_cands_list):
-            if top_idx is None:
-                continue
-            bwd_vals = bwd_buf[q_idx]
-            observed_mask = bwd_vals > reached_floor
-            if int(observed_mask.sum()) < 2:
-                continue
-            neutral = float(np.median(bwd_vals[observed_mask]))
-            bwd_filled = np.where(observed_mask, bwd_vals, neutral).astype(np.float64)
-            row_scores = all_scores[q_idx]
-            combined = row_scores[top_idx].astype(np.float64) + float(beta) * bwd_filled
-            if top_idx.size < n_ent:
-                outside_mask = row_scores > reached_floor
-                outside_mask[top_idx] = False
-                if np.any(outside_mask):
-                    cut = float(row_scores[outside_mask].max())
-                    combined = combined - float(combined.min()) + cut + 1e-4
-            reranked[q_idx, top_idx] = combined.astype(reranked.dtype)
-        return reranked
-
-    def _reciprocal_rerank_split(
-        self,
-        all_subs: np.ndarray,
-        all_rels: np.ndarray,
-        all_scores: np.ndarray,
-        data: str,
-        top_m: int = 64,
-        beta: float = 0.35,
-    ) -> np.ndarray:
-        if all_scores.shape[0] == 0 or top_m <= 0 or beta <= 0.0:
-            return all_scores
-        top_cands_list, rev_requests = self._prepare_reciprocal_requests(
-            all_subs, all_rels, all_scores, top_m=top_m
-        )
-        if not rev_requests:
-            return all_scores
-        bwd_buf = self._collect_reverse_scores(top_cands_list, rev_requests, data)
-        return self._apply_reciprocal_fusion(
-            all_scores, top_cands_list, bwd_buf, beta=beta
-        )
-
-    def _snapshot_eval_scores(
-        self,
-        subs_parts,
-        rels_parts,
-        data: str,
-        snapshot_states,
-        use_reciprocal: bool = True,
-        top_m: int = 64,
-        beta: float = 0.35,
-    ) -> np.ndarray:
-        orig_model_state = {
-            name: value.detach().clone()
-            for name, value in self.model.state_dict().items()
-        }
-        try:
-            fwd_model_views = []
-            for snap_state in snapshot_states:
-                self.model.load_state_dict(snap_state, strict=True)
-                with self._eval_rng_context(data):
-                    self.model.eval()
-                    with torch.inference_mode():
-                        if use_reciprocal:
-                            parts = [
-                                self._forward_eval_scores(subs, rels, data, batch_id)
-                                for batch_id, (subs, rels) in enumerate(
-                                    zip(subs_parts, rels_parts)
-                                )
-                            ]
-                        else:
-                            parts = [
-                                self.model(
-                                    subs,
-                                    rels,
-                                    mode=data,
-                                    sample_z=False,
-                                    return_aux=False,
-                                ).detach().cpu().numpy()
-                                for subs, rels in zip(subs_parts, rels_parts)
-                            ]
-                fwd_model_views.append(np.concatenate(parts, axis=0))
-
-            all_scores = self._logmeanexp_scores(fwd_model_views)
-            if not use_reciprocal or top_m <= 0 or beta <= 0.0:
-                return all_scores
-
-            all_subs = np.concatenate(subs_parts, axis=0)
-            all_rels = np.concatenate(rels_parts, axis=0)
-            top_cands_list, rev_requests = self._prepare_reciprocal_requests(
-                all_subs, all_rels, all_scores, top_m=top_m
-            )
-            if not rev_requests:
-                return all_scores
-
-            bwd_per_model = []
-            for snap_state in snapshot_states:
-                self.model.load_state_dict(snap_state, strict=True)
-                with self._eval_rng_context(data):
-                    self.model.eval()
-                    with torch.inference_mode():
-                        bwd_per_model.append(
-                            self._collect_reverse_scores(
-                                top_cands_list, rev_requests, data
-                            )
-                        )
-
-            bwd_ens = []
-            for q_idx, cands in enumerate(top_cands_list):
-                if cands is None:
-                    bwd_ens.append(None)
-                else:
-                    bwd_ens.append(
-                        self._logmeanexp_scores(
-                            [model_buf[q_idx] for model_buf in bwd_per_model]
-                        )
-                    )
-            return self._apply_reciprocal_fusion(
-                all_scores, top_cands_list, bwd_ens, beta=beta
-            )
-        finally:
-            self.model.load_state_dict(orig_model_state, strict=True)
-
-    def evaluate_split(
-        self, data: str, use_reciprocal=None, use_snapshots: bool = False
-    ):
+    def evaluate_split(self, data: str):
         if data not in {"valid", "test"}:
             raise ValueError(f"unknown evaluation split: {data}")
         n_data = self.loader.n_valid if data == "valid" else self.loader.n_test
@@ -533,45 +347,17 @@ class BaseModel:
         ranking = []
         masks = []
 
-        active_reciprocal = (
-            self.reciprocal_eval if use_reciprocal is None else bool(use_reciprocal)
-        )
-        active_snapshots = (
-            self.snapshot_states[: self.snapshot_k]
-            if (
-                self.inductive
-                and use_snapshots
-                and self.snapshot_k > 1
-                and len(self.snapshot_states) >= 2
-            )
-            else []
-        )
-        if active_snapshots:
-            subs_parts = []
-            rels_parts = []
-            labels_parts = []
-            for batch_id in range(n_batch):
-                start = batch_id * self.n_batch
-                end = min(n_data, start + self.n_batch)
-                subs, rels, labels = self.loader.get_batch(
-                    np.arange(start, end), data=data
-                )
-                subs_parts.append(subs)
-                rels_parts.append(rels)
-                labels_parts.append(labels)
-            if subs_parts:
-                all_scores = self._snapshot_eval_scores(
-                    subs_parts,
-                    rels_parts,
-                    data,
-                    active_snapshots,
-                    use_reciprocal=active_reciprocal,
-                )
-                offset = 0
-                for subs, rels, labels in zip(subs_parts, rels_parts, labels_parts):
-                    bsz = len(subs)
-                    scores = all_scores[offset : offset + bsz]
-                    offset += bsz
+        with self._evaluation_context(data):
+            self._sync_replicas(train_mode=False)
+            with torch.inference_mode():
+                for batch_id in range(n_batch):
+                    start = batch_id * self.n_batch
+                    end = min(n_data, start + self.n_batch)
+                    subs, rels, labels = self.loader.get_batch(
+                        np.arange(start, end), data=data
+                    )
+                    scores = self._eval_batch_scores(subs, rels, data)
+
                     filters = np.zeros_like(labels, dtype=bool)
                     for row, (sub, rel) in enumerate(zip(subs, rels)):
                         known = filters_dict.get((int(sub), int(rel)), [])
@@ -581,76 +367,6 @@ class BaseModel:
                             * int(labels[row].sum())
                         )
                     ranking.extend(cal_ranks(scores, labels, filters))
-            return cal_performance(np.asarray(ranking), masks)
-
-        with self._evaluation_context(data):
-            self.model.eval()
-            with torch.inference_mode():
-                if self.inductive and active_reciprocal:
-                    subs_parts = []
-                    rels_parts = []
-                    labels_parts = []
-                    scores_parts = []
-                    for batch_id in range(n_batch):
-                        start = batch_id * self.n_batch
-                        end = min(n_data, start + self.n_batch)
-                        subs, rels, labels = self.loader.get_batch(
-                            np.arange(start, end), data=data
-                        )
-                        scores = self._forward_eval_scores(
-                            subs, rels, data, batch_id
-                        )
-                        subs_parts.append(subs)
-                        rels_parts.append(rels)
-                        labels_parts.append(labels)
-                        scores_parts.append(scores)
-                    if scores_parts:
-                        all_subs = np.concatenate(subs_parts, axis=0)
-                        all_rels = np.concatenate(rels_parts, axis=0)
-                        all_scores = np.concatenate(scores_parts, axis=0)
-                        all_scores = self._reciprocal_rerank_split(
-                            all_subs, all_rels, all_scores, data
-                        )
-                        offset = 0
-                        for subs, rels, labels in zip(
-                            subs_parts, rels_parts, labels_parts
-                        ):
-                            bsz = len(subs)
-                            scores = all_scores[offset : offset + bsz]
-                            offset += bsz
-                            filters = np.zeros_like(labels, dtype=bool)
-                            for row, (sub, rel) in enumerate(zip(subs, rels)):
-                                known = filters_dict.get((int(sub), int(rel)), [])
-                                filters[row, np.asarray(known, dtype=np.int64)] = True
-                                masks.extend(
-                                    [max(n_ent - len(known), 1)]
-                                    * int(labels[row].sum())
-                                )
-                            ranking.extend(cal_ranks(scores, labels, filters))
-                else:
-                    for batch_id in range(n_batch):
-                        start = batch_id * self.n_batch
-                        end = min(n_data, start + self.n_batch)
-                        subs, rels, labels = self.loader.get_batch(
-                            np.arange(start, end), data=data
-                        )
-                        scores = self.model(
-                            subs,
-                            rels,
-                            mode=data,
-                            sample_z=False,
-                            return_aux=False,
-                        ).detach().cpu().numpy()
-
-                        filters = np.zeros_like(labels, dtype=bool)
-                        for row, (sub, rel) in enumerate(zip(subs, rels)):
-                            known = filters_dict.get((int(sub), int(rel)), [])
-                            filters[row, np.asarray(known, dtype=np.int64)] = True
-                            masks.extend(
-                                [max(n_ent - len(known), 1)]
-                                * int(labels[row].sum())
-                            )
-                        ranking.extend(cal_ranks(scores, labels, filters))
 
         return cal_performance(np.asarray(ranking), masks)
 

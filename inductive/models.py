@@ -1,4 +1,5 @@
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
@@ -389,8 +390,12 @@ class FMGNNReasoner(nn.Module):
         self.dropedge_rate = float(getattr(params, "dropedge_rate", 0.0))
         if not 0.0 <= self.dropedge_rate < 1.0:
             raise ValueError("dropedge_rate must be in [0, 1)")
+        self.rel_perm_rate = float(getattr(params, "rel_perm_rate", 0.0))
+        if not 0.0 <= self.rel_perm_rate <= 1.0:
+            raise ValueError("rel_perm_rate must be in [0, 1]")
+        self._dropedge_seed = int(getattr(params, "seed", 1234)) + 77431
         self._dropedge_generator = torch.Generator(device=params.device)
-        self._dropedge_generator.manual_seed(int(getattr(params, "seed", 1234)) + 77431)
+        self._dropedge_generator.manual_seed(self._dropedge_seed)
         self.local_relation_context = bool(
             getattr(params, "local_relation_context", False)
         )
@@ -521,9 +526,12 @@ class FMGNNReasoner(nn.Module):
         
         if not self.local_relation_context:
             return hidden
-        profile = self.loader.get_candidate_relation_profile(
-            nodes.detach().cpu().numpy(), mode
-        ).to(device=hidden.device, dtype=hidden.dtype)
+        loader_lock = getattr(self.loader, "_thread_lock", None)
+        with loader_lock if loader_lock is not None else nullcontext():
+            profile = self.loader.get_candidate_relation_profile(
+                nodes.detach().cpu().numpy(), mode
+            )
+        profile = profile.to(device=hidden.device, dtype=hidden.dtype)
         
         
         local = self.local_relation_encoder(torch.log1p(profile))
@@ -553,6 +561,10 @@ class FMGNNReasoner(nn.Module):
         )
         _, fact_group = torch.unique(canonical_facts, dim=0, return_inverse=True)
         n_unique = int(fact_group.max().item()) + 1
+        if self._dropedge_generator.device != edges.device:
+            self._dropedge_generator = torch.Generator(device=edges.device)
+            dev_offset = int(edges.device.index or 0) * 1009 if edges.device.type == "cuda" else 0
+            self._dropedge_generator.manual_seed(self._dropedge_seed + dev_offset)
         retain_fact = torch.rand(
             n_unique, device=edges.device, generator=self._dropedge_generator
         ) >= self.dropedge_rate
@@ -566,18 +578,36 @@ class FMGNNReasoner(nn.Module):
         q_sub = torch.as_tensor(subs, dtype=torch.long, device=device)
         q_rel = torch.as_tensor(rels, dtype=torch.long, device=device)
 
-        nodes = self.loader.get_ppr_subgraph(
-            q_sub.detach().cpu().numpy(), self.topk, mode
-        )
+        loader_lock = getattr(self.loader, "_thread_lock", None)
+        with loader_lock if loader_lock is not None else nullcontext():
+            nodes = self.loader.get_ppr_subgraph(
+                q_sub.detach().cpu().numpy(), self.topk, mode
+            )
+        nodes = nodes.to(device, non_blocking=True)
         n_ent = self._entity_count(mode)
         ppr_mask = torch.zeros(
             (batch_size, n_ent), dtype=torch.bool, device=device
         )
         ppr_mask[nodes[:, 0], nodes[:, 1]] = True
-        edges = self.loader.get_subgraph_edges(
-            nodes.detach().cpu().numpy(), batch_size, mode
-        )
+        with loader_lock if loader_lock is not None else nullcontext():
+            edges = self.loader.get_subgraph_edges(
+                nodes.detach().cpu().numpy(), batch_size, mode
+            )
+        edges = edges.to(device, non_blocking=True)
         edges = self._drop_message_edges(edges, mode)
+        if (
+            self.training
+            and mode == "train"
+            and self.rel_perm_rate > 0.0
+            and torch.rand(1, device=device).item() < self.rel_perm_rate
+        ):
+            perm_base = torch.randperm(self.n_rel, device=device)
+            perm = torch.arange(2 * self.n_rel + 1, device=device)
+            perm[: self.n_rel] = perm_base
+            perm[self.n_rel : 2 * self.n_rel] = perm_base + self.n_rel
+            q_rel = perm[q_rel]
+            edges = edges.clone()
+            edges[:, 2] = perm[edges[:, 2]]
         boundary = torch.zeros((nodes.size(0), self.hidden_dim), device=device)
         head_mask = nodes[:, 1] == q_sub[nodes[:, 0]]
         if torch.any(head_mask):

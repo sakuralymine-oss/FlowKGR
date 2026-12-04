@@ -243,7 +243,11 @@ class DataLoader:
             if rows
             else np.zeros((0, 2), dtype=np.int64)
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = (
+            torch.device(f"cuda:{torch.cuda.current_device()}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         return torch.as_tensor(nodes, dtype=torch.long, device=device)
 
     def get_subgraph_edges(
@@ -286,7 +290,11 @@ class DataLoader:
         selected = np.concatenate(
             (selected, source_index[:, None], target_index[:, None]), axis=1
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = (
+            torch.device(f"cuda:{torch.cuda.current_device()}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         return torch.as_tensor(selected, dtype=torch.long, device=device)
 
     @staticmethod
@@ -457,46 +465,69 @@ class InductiveDataLoader:
         forward = self._source_train_forward
         if self.fact_supervision_ratio <= 0.0:
             support_forward = self._source_train_forward_raw
-            extra_forward = []
+            extra_triples = []
         else:
             if len(forward) < 2:
                 raise ValueError("fact supervision requires at least two train facts")
 
-            groups = defaultdict(list)
+            fwd_groups = defaultdict(list)
+            inv_groups = defaultdict(list)
             for h, r, t in forward:
-                groups[(h, r)].append((h, r, t))
+                fwd_groups[(h, r)].append((h, r, t))
+                inv_groups[(t, r)].append((h, r, t))
 
-            budget = max(1, int(len(forward) * self.fact_supervision_ratio))
-            max_extra_queries = max(1, self._base_train_query_count // 2)
-            selected = set()
-            used_facts = 0
-            keys = list(groups)
-            for index in np.random.permutation(len(keys)):
-                key = keys[int(index)]
-                size = len(groups[key])
-                if used_facts + size > budget:
+            half_budget = max(1, int(len(forward) * self.fact_supervision_ratio * 0.5))
+            max_half_queries = max(1, self._base_train_query_count // 2)
+
+            selected_fwd = set()
+            used_fwd = 0
+            fwd_keys = list(fwd_groups)
+            for index in np.random.permutation(len(fwd_keys)):
+                key = fwd_keys[int(index)]
+                size = len(fwd_groups[key])
+                if used_fwd + size > half_budget:
                     continue
-                if len(selected) >= max_extra_queries:
+                if len(selected_fwd) >= max_half_queries:
                     break
-                selected.add(key)
-                used_facts += size
-                if used_facts >= budget:
+                selected_fwd.add(key)
+                used_fwd += size
+                if used_fwd >= half_budget:
                     break
 
-            if not selected:
-                smallest = min(keys, key=lambda key: len(groups[key]))
-                if len(groups[smallest]) >= len(forward):
+            selected_inv = set()
+            used_inv = 0
+            inv_keys = list(inv_groups)
+            for index in np.random.permutation(len(inv_keys)):
+                key = inv_keys[int(index)]
+                size = len(inv_groups[key])
+                if used_inv + size > half_budget:
+                    continue
+                if len(selected_inv) >= max_half_queries:
+                    break
+                selected_inv.add(key)
+                used_inv += size
+                if used_inv >= half_budget:
+                    break
+
+            if not selected_fwd and not selected_inv:
+                smallest = min(fwd_keys, key=lambda key: len(fwd_groups[key]))
+                if len(fwd_groups[smallest]) >= len(forward):
                     raise ValueError("cannot hold out a query while retaining a support graph")
-                selected.add(smallest)
+                selected_fwd.add(smallest)
 
             support_forward = [
                 triple for triple in self._source_train_forward_raw
-                if triple[:2] not in selected
+                if (triple[0], triple[1]) not in selected_fwd
+                and (triple[2], triple[1]) not in selected_inv
             ]
-            extra_forward = [triple for triple in forward if triple[:2] in selected]
+            extra_triples = [
+                [h, r, t] for h, r, t in forward if (h, r) in selected_fwd
+            ] + [
+                [t, r + self.n_rel, h] for h, r, t in forward if (t, r) in selected_inv
+            ]
             assert support_forward, "inductive training support must not be empty"
 
-        self._extra_query_count = len(set((h, r) for h, r, _ in extra_forward))
+        self._extra_query_count = len(set((h, r) for h, r, _ in extra_triples))
         self.train_graph_triples = self.double_triples(support_forward)
         support_answers = defaultdict(set)
         for h, r, t in self.train_graph_triples:
@@ -511,7 +542,7 @@ class InductiveDataLoader:
         )
         self._ppr_cache_train = {}
 
-        self.train_triples = self._base_train_triples + [list(t) for t in extra_forward]
+        self.train_triples = self._base_train_triples + extra_triples
         self.train_q, self.train_a = self.load_query(self.train_triples)
         self.n_train = len(self.train_q)
 
@@ -670,7 +701,11 @@ class InductiveDataLoader:
         counts = profile[nodes[:, 1]].toarray().astype(
             np.float32, copy=False
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = (
+            torch.device(f"cuda:{torch.cuda.current_device()}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         return torch.as_tensor(counts, dtype=torch.float32, device=device)
 
     @staticmethod
@@ -738,7 +773,11 @@ class InductiveDataLoader:
             if rows
             else np.zeros((0, 2), dtype=np.int64)
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = (
+            torch.device(f"cuda:{torch.cuda.current_device()}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         return torch.as_tensor(nodes, dtype=torch.long, device=device)
 
     def get_subgraph_edges(
@@ -771,7 +810,11 @@ class InductiveDataLoader:
         selected = np.concatenate(
             (selected, source_index[:, None], target_index[:, None]), axis=1
         )
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        device = (
+            torch.device(f"cuda:{torch.cuda.current_device()}")
+            if torch.cuda.is_available()
+            else torch.device("cpu")
+        )
         return torch.as_tensor(selected, dtype=torch.long, device=device)
 
 
